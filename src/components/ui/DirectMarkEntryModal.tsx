@@ -75,6 +75,18 @@ export function DirectMarkEntryModal({
     setScores(prev => ({ ...prev, [key]: val }));
   };
 
+  const handleScoreChange = (key: string, text: string, max: number) => {
+    const numericText = text.replace(/[^0-9]/g, '');
+    if (numericText === '') {
+      setScores(prev => {
+        const { [key]: _removed, ...rest } = prev;
+        return rest;
+      });
+      return;
+    }
+    updateScore(key, Number(numericText), max);
+  };
+
   const getTotal = () => {
     return entryMode === 'total_only'
       ? Number(scores.total ?? 0)
@@ -85,9 +97,40 @@ export function DirectMarkEntryModal({
     if (!Number.isFinite(eventTotalMarks) || eventTotalMarks <= 0) {
       Alert.alert('Scoring configuration required', 'Configure maximum marks for this competition first.'); return;
     }
-    const total = getTotal();
-    onSave(total, eventTotalMarks);
-    onClose();
+    if (entryMode === 'criteria' && eventCriteria.length === 0) {
+      Alert.alert('Scoring configuration required', 'No scoring criteria are configured for this competition.'); return;
+    }
+    const missingKeys = entryMode === 'total_only'
+      ? (scores.total === undefined ? ['total'] : [])
+      : eventCriteria.filter(criterion => scores[criterion.key] === undefined).map(criterion => criterion.key);
+    const save = () => {
+      const completedScores = entryMode === 'total_only'
+        ? { ...scores, total: scores.total ?? 0 }
+        : eventCriteria.reduce((next, criterion) => ({ ...next, [criterion.key]: scores[criterion.key] ?? 0 }), scores);
+      const total = entryMode === 'total_only'
+        ? Number(completedScores.total)
+        : Object.values(completedScores as Record<string, number>).reduce((sum, value) => sum + Number(value), 0);
+      onSave(total, eventTotalMarks);
+      onClose();
+    };
+
+    if (missingKeys.length === 0) {
+      save();
+      return;
+    }
+
+    const missingLabels = entryMode === 'total_only'
+      ? ['Total mark']
+      : eventCriteria.filter(criterion => missingKeys.includes(criterion.key)).map(criterion => criterion.label || criterion.key);
+    const description = `Blank ${missingLabels.join(', ')} field(s) for Judge ${judgeIndex} will be saved as 0 for Code ${codeLetter}.`;
+    if (Platform.OS === 'web') {
+      if (window.confirm(`${description}\n\nContinue?`)) save();
+      return;
+    }
+    Alert.alert('Blank marks will be 0', description, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Save as 0', onPress: save },
+    ]);
   };
 
   return (
@@ -125,7 +168,7 @@ export function DirectMarkEntryModal({
                       <TextInput
                         keyboardType="numeric"
                         value={scores.total !== undefined ? scores.total.toString() : ''}
-                        onChangeText={(val) => updateScore('total', Number(val), eventTotalMarks)}
+                        onChangeText={(val) => handleScoreChange('total', val, eventTotalMarks)}
                         style={{ width: 60, height: 40, textAlign: 'center', fontSize: 16, fontWeight: 'bold' }}
                       />
                       <View className="bg-slate-100 h-full px-2 justify-center border-l border-slate-200">
@@ -144,7 +187,7 @@ export function DirectMarkEntryModal({
                         <TextInput
                           keyboardType="numeric"
                           value={scores[c.key] !== undefined ? scores[c.key].toString() : ''}
-                          onChangeText={(val) => updateScore(c.key, Number(val), c.max)}
+                          onChangeText={(val) => handleScoreChange(c.key, val, c.max)}
                           style={{ width: 50, height: 36, textAlign: 'center', fontSize: 14, fontWeight: 'bold' }}
                         />
                       </View>

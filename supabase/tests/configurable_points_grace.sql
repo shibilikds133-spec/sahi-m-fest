@@ -13,7 +13,7 @@ DO $$
 DECLARE tenant uuid:=gen_random_uuid(); other_tenant uuid:=gen_random_uuid(); admin uuid:=gen_random_uuid(); judge_user uuid:=gen_random_uuid();
   festival uuid:=gen_random_uuid(); root uuid:=gen_random_uuid(); fields jsonb; config jsonb; saved public.points_config;
   item_ids uuid[]:='{}'; schedule_ids uuid[]:='{}'; team_ids uuid[]:='{}'; reg_ids uuid[]:='{}';
-  item uuid; schedule uuid; team uuid; participant uuid; reg uuid; i integer; j integer; entry_size integer;
+  item uuid; schedule uuid; team uuid; participant uuid; reg uuid; judge2 uuid; i integer; j integer; entry_size integer;
   entries jsonb; answer jsonb; award jsonb; group_award jsonb; group_config jsonb; draft jsonb:='{}'; workspace jsonb; submission jsonb; request uuid;
   f1 uuid:=gen_random_uuid(); f2 uuid:=gen_random_uuid(); expected integer[]:=ARRAY[16,24,22,30]; ctx jsonb;
   token_id uuid:=gen_random_uuid(); judge_id uuid:=gen_random_uuid(); token_value text:=upper(gen_random_uuid()::text);
@@ -89,7 +89,10 @@ BEGIN
   PERFORM pg_temp.denied(format('select public.save_scoring_configuration(%L,0,%L::jsonb,null)',festival,config),'stale config save rejected');
   PERFORM pg_temp.denied(format('select public.save_scoring_configuration(%L,1,%L::jsonb,null)',festival,config-'grade_thresholds'),'missing thresholds rejected');
   FOR i IN 1..4 LOOP
-    SELECT jsonb_agg(jsonb_build_object('registration_id',r.id,'raw_marks',jsonb_build_array(jsonb_build_object('total',CASE r.code_letter WHEN 'C1' THEN 76 WHEN 'C2' THEN 64 ELSE 52 END,'maximum',80))) ORDER BY r.code_letter)
+    SELECT jsonb_agg(jsonb_build_object('registration_id',r.id,'raw_marks',jsonb_build_array(
+      jsonb_build_object('total',CASE r.code_letter WHEN 'C1' THEN 76 WHEN 'C2' THEN 64 ELSE 52 END,'maximum',80),
+      jsonb_build_object('total',CASE r.code_letter WHEN 'C1' THEN 76 WHEN 'C2' THEN 64 ELSE 52 END,'maximum',80),
+      jsonb_build_object('total',CASE r.code_letter WHEN 'C1' THEN 76 WHEN 'C2' THEN 64 ELSE 52 END,'maximum',80))) ORDER BY r.code_letter)
       INTO entries FROM public.registrations r WHERE r.item_id=item_ids[i];
     answer:=public.preview_competition_points(schedule_ids[i],1,entries,'manual');
     SELECT value->'calculation' INTO award FROM jsonb_each(answer->'results') WHERE (value->>'rank')::integer=1;
@@ -121,7 +124,8 @@ BEGIN
     INSERT INTO public.registrations(tenant_id,festival_id,item_id,participant_id,organisation_id,status,is_verified,code_letter)
       VALUES(tenant,festival,item,participant,team_ids[j],'approved',true,'G'||j);
   END LOOP;
-  SELECT jsonb_agg(jsonb_build_object('registration_id',r.id,'raw_marks',jsonb_build_array(jsonb_build_object('total',70,'maximum',80))))
+  SELECT jsonb_agg(jsonb_build_object('registration_id',r.id,'raw_marks',jsonb_build_array(
+    jsonb_build_object('total',70,'maximum',80),jsonb_build_object('total',70,'maximum',80),jsonb_build_object('total',70,'maximum',80))))
     INTO entries FROM public.registrations r WHERE r.item_id=item;
   answer:=public.preview_competition_points(schedule,1,entries,'manual');
   PERFORM pg_temp.assert((SELECT bool_and((value->'calculation'->>'group_size')::integer=5) FROM jsonb_each(answer->'results')),
@@ -133,7 +137,10 @@ BEGIN
   config:=jsonb_set(config,'{rank_1_points}','1');
   saved:=public.save_scoring_configuration(festival,1,config,'Lower rank points');
   PERFORM pg_temp.assert((SELECT points_awarded=16 FROM public.results WHERE schedule_id=schedule_ids[1] AND rank=1),'editing config preserves old published result');
-  SELECT jsonb_agg(jsonb_build_object('registration_id',r.id,'raw_marks',jsonb_build_array(jsonb_build_object('total',CASE r.code_letter WHEN 'C1' THEN 76 WHEN 'C2' THEN 64 ELSE 52 END,'maximum',80)))) INTO entries FROM public.registrations r WHERE r.item_id=item_ids[1];
+  UPDATE public.schedules SET expected_judge_count=2 WHERE id=schedule_ids[1];
+  SELECT jsonb_agg(jsonb_build_object('registration_id',r.id,'raw_marks',jsonb_build_array(
+    jsonb_build_object('total',CASE r.code_letter WHEN 'C1' THEN 76 WHEN 'C2' THEN 64 ELSE 52 END,'maximum',80),
+    jsonb_build_object('total',CASE r.code_letter WHEN 'C1' THEN 76 WHEN 'C2' THEN 64 ELSE 52 END,'maximum',80)))) INTO entries FROM public.registrations r WHERE r.item_id=item_ids[1];
   PERFORM public.publish_competition_results(schedule_ids[1],2,entries,'manual',gen_random_uuid());
   PERFORM pg_temp.assert((SELECT points_awarded=10 FROM public.results WHERE schedule_id=schedule_ids[1] AND rank=1),'republish can reduce an award');
   PERFORM pg_temp.assert((SELECT count(*)=2 FROM public.points_config_versions WHERE festival_id=festival),'configuration versions retained');
@@ -167,8 +174,26 @@ BEGIN
     UPDATE public.registrations SET status='approved' WHERE festival_id=festival AND organisation_id=team_ids[3];
   END IF;
 
+  SELECT jsonb_agg(jsonb_build_object('registration_id',r.id,'raw_marks',jsonb_build_array(
+    jsonb_build_object('judge_slot',1,'total',CASE r.code_letter WHEN 'C1' THEN 0 ELSE 70 END,'maximum',80),
+    jsonb_build_object('judge_slot',2,'total',70,'maximum',80))) ORDER BY r.code_letter)
+    INTO entries FROM public.registrations r WHERE r.item_id=item_ids[1];
+  answer:=public.preview_competition_points(schedule_ids[1],2,entries,'manual');
+  SELECT id INTO reg FROM public.registrations WHERE item_id=item_ids[1] AND code_letter='C1';
+  PERFORM pg_temp.assert((answer->'results'->reg::text->>'percentage')::numeric=43.75,
+    'manual entry preserves an explicit zero and identifies both required judge slots');
+  SELECT jsonb_agg(jsonb_build_object('registration_id',r.id,'raw_marks',jsonb_build_array(
+    jsonb_build_object('judge_slot',1,'total',70,'maximum',80),
+    jsonb_build_object('judge_slot',3,'total',70,'maximum',80))) ORDER BY r.code_letter)
+    INTO entries FROM public.registrations r WHERE r.item_id=item_ids[1];
+  PERFORM pg_temp.denied(format('select public.preview_competition_points(%L,2,%L::jsonb,''manual'')',schedule_ids[1],entries),
+    'manual entry rejects a missing required judge slot');
+
   INSERT INTO public.judges(id,tenant_id,festival_id,name) VALUES(judge_id,tenant,festival,'Test judge');
   INSERT INTO public.schedule_judge_assignments(tenant_id,schedule_id,judge_id,status) VALUES(tenant,schedule_ids[1],judge_id,'active');
+  judge2:=gen_random_uuid();
+  INSERT INTO public.judges(id,tenant_id,festival_id,name) VALUES(judge2,tenant,festival,'Second test judge');
+  INSERT INTO public.schedule_judge_assignments(tenant_id,schedule_id,judge_id,status) VALUES(tenant,schedule_ids[1],judge2,'active');
   INSERT INTO public.judge_tokens(id,tenant_id,schedule_id,judge_id,token,is_used,status,is_revoked,expires_at) VALUES(token_id,tenant,schedule_ids[1],judge_id,token_value,false,'approved',false,now()+interval '1 hour');
   ctx:=public.get_judge_scoring_context(token_value);
   PERFORM pg_temp.assert(ctx->'grade_thresholds'=config->'grade_thresholds','judge receives configured grade percentages');
@@ -181,6 +206,19 @@ BEGIN
     SELECT id INTO reg FROM public.registrations WHERE item_id=item_ids[1] AND code_letter='C'||j;
     PERFORM public.upsert_judge_mark(token_value,reg,'{}',CASE j WHEN 2 THEN 64 ELSE 52 END,'final','total_only',80,'[]');
   END LOOP;
+  SELECT jsonb_agg(jsonb_build_object('registration_id',r.id) ORDER BY r.code_letter)
+    INTO entries FROM public.registrations r WHERE r.item_id=item_ids[1];
+  PERFORM pg_temp.denied(format('select public.preview_competition_points(%L,2,%L::jsonb,''judges'')',schedule_ids[1],entries),
+    'publication preview rejects a participant missing a required judge entry');
+  INSERT INTO public.mark_entries(tenant_id,schedule_id,registration_id,judge_id,total_mark,criteria_scores,entry_mode_snapshot,max_mark_snapshot,criteria_snapshot,is_final,is_draft)
+    SELECT tenant,schedule_ids[1],r.id,judge2,CASE r.code_letter WHEN 'C1' THEN 0 WHEN 'C2' THEN 64 ELSE 52 END,
+      '{}'::jsonb,'total_only',80,'[]'::jsonb,true,false
+    FROM public.registrations r WHERE r.item_id=item_ids[1];
+  answer:=public.preview_competition_points(schedule_ids[1],2,entries,'judges');
+  SELECT id INTO reg FROM public.registrations WHERE item_id=item_ids[1] AND code_letter='C1';
+  PERFORM pg_temp.assert((answer->'results'->reg::text->>'percentage')::numeric=47.5,
+    'an explicitly entered zero is included as a judge score, not treated as missing');
+  SELECT id INTO reg FROM public.registrations WHERE item_id=item_ids[1] AND code_letter='C3';
   participant:=gen_random_uuid();
   INSERT INTO public.judges(id,tenant_id,festival_id,name) VALUES(participant,tenant,festival,'Removed judge');
   INSERT INTO public.schedule_judge_assignments(tenant_id,schedule_id,judge_id,status) VALUES(tenant,schedule_ids[1],participant,'active');
