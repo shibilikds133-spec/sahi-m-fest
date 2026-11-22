@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from "react";
+import * as Device from "expo-device";
 import {
   Modal,
   Platform,
@@ -246,11 +247,13 @@ function DesktopSidebar({
   collapsed,
   onToggle,
   festivalName,
+  tablet = false,
 }: {
   pathname: string;
   collapsed: boolean;
   onToggle: () => void;
   festivalName: string;
+  tablet?: boolean;
 }) {
   const router = useRouter();
   const { user, role, logout } = useAuthStore();
@@ -260,7 +263,11 @@ function DesktopSidebar({
   return (
     <View
       className="no-print"
-      style={[styles.sidebar, collapsed && styles.sidebarCollapsed]}
+      style={[
+        styles.sidebar,
+        tablet && styles.sidebarTablet,
+        collapsed && styles.sidebarCollapsed,
+      ]}
     >
       <View>
         <View style={[styles.brand, collapsed && styles.brandCollapsed]}>
@@ -279,23 +286,25 @@ function DesktopSidebar({
               <Text style={styles.brandCaption}>Festival workspace</Text>
             </View>
           )}
-          <TouchableOpacity
-            accessibilityRole="button"
-            accessibilityLabel={
-              collapsed ? "Expand sidebar" : "Collapse sidebar"
-            }
-            onPress={onToggle}
-            style={[
-              styles.sidebarToggle,
-              collapsed && styles.sidebarToggleCollapsed,
-            ]}
-          >
-            {collapsed ? (
-              <PanelLeftOpen size={18} color={ui.colors.textMuted} />
-            ) : (
-              <PanelLeftClose size={18} color={ui.colors.textMuted} />
-            )}
-          </TouchableOpacity>
+          {!tablet && (
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel={
+                collapsed ? "Expand sidebar" : "Collapse sidebar"
+              }
+              onPress={onToggle}
+              style={[
+                styles.sidebarToggle,
+                collapsed && styles.sidebarToggleCollapsed,
+              ]}
+            >
+              {collapsed ? (
+                <PanelLeftOpen size={18} color={ui.colors.textMuted} />
+              ) : (
+                <PanelLeftClose size={18} color={ui.colors.textMuted} />
+              )}
+            </TouchableOpacity>
+          )}
         </View>
 
         {!collapsed && <Text style={styles.navCaption}>Platform</Text>}
@@ -663,7 +672,9 @@ export function AdminAppShell({ children }: { children: React.ReactNode }) {
   const { width } = useWindowDimensions();
   const [menuOpen, setMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const isDesktop = width >= 900;
+  const isTablet = Device.deviceType === Device.DeviceType.TABLET;
+  const isDesktop = width >= 900 && !isTablet;
+  const isMobile = !isTablet && !isDesktop;
   const hasIntegratedSectionHeader = pathname.includes("/settings/leaderboard");
   const pageTitle = useMemo(() => getPageTitle(pathname), [pathname]);
   const { useActiveFestival } = useFestival();
@@ -679,38 +690,37 @@ export function AdminAppShell({ children }: { children: React.ReactNode }) {
   return (
     <View style={styles.shell}>
       <JudgeApprovalToast />
-      {isDesktop && (
+      {(isDesktop || isTablet) && (
         <DesktopSidebar
           pathname={pathname}
-          collapsed={sidebarCollapsed}
+          collapsed={isTablet ? false : sidebarCollapsed}
           onToggle={() => setSidebarCollapsed((current) => !current)}
           festivalName={festivalName}
+          tablet={isTablet}
         />
       )}
       <View style={styles.shellMain}>
         {isDesktop && !hasIntegratedSectionHeader && (
           <View className="no-print" style={styles.topbar}>
-            <View>
-              <Text style={styles.topbarEyebrow}>{festivalName}</Text>
-              <Text style={styles.topbarTitle}>{pageTitle}</Text>
-            </View>
+            <Text style={styles.topbarTitle} numberOfLines={1}>
+              {pageTitle}
+            </Text>
             <View style={styles.topbarActions}>
               <TouchableOpacity style={styles.topbarIconButton}>
                 <Bell size={19} color={ui.colors.textMuted} />
               </TouchableOpacity>
               <View style={styles.onlinePill}>
                 <View style={styles.onlineDot} />
-                <Text style={styles.onlineText}>Online</Text>
               </View>
             </View>
           </View>
         )}
-        <View style={[styles.content, !isDesktop && styles.mobileContent]}>
+        <View style={[styles.content, isMobile && styles.mobileContent]}>
           {children}
         </View>
       </View>
 
-      {!isDesktop && (
+      {isMobile && (
         <>
           <MobileBottomBar
             pathname={pathname}
@@ -759,6 +769,10 @@ const styles = StyleSheet.create({
   sidebarCollapsed: {
     width: 68,
     paddingHorizontal: 8,
+  },
+  sidebarTablet: {
+    width: 228,
+    paddingHorizontal: 9,
   },
   brand: {
     flexDirection: "row",
@@ -931,18 +945,13 @@ const styles = StyleSheet.create({
       default: {},
     }),
   },
-  topbarEyebrow: {
-    color: ui.colors.primary,
-    fontFamily: "Poppins_700Bold",
-    fontSize: 9,
-    letterSpacing: 1.2,
-    textTransform: "uppercase",
-  },
   topbarTitle: {
     color: ui.colors.text,
     fontFamily: "Poppins_700Bold",
-    fontSize: 20,
-    lineHeight: 26,
+    fontSize: 18,
+    lineHeight: 24,
+    flex: 1,
+    minWidth: 0,
   },
   topbarActions: {
     flexDirection: "row",
@@ -960,24 +969,19 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   onlinePill: {
+    width: 34,
     height: 34,
     borderRadius: 17,
-    paddingHorizontal: 11,
     backgroundColor: ui.colors.successSoft,
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    justifyContent: "center",
   },
   onlineDot: {
     width: 7,
     height: 7,
     borderRadius: 4,
     backgroundColor: ui.colors.success,
-  },
-  onlineText: {
-    color: ui.colors.success,
-    fontFamily: "Poppins_700Bold",
-    fontSize: 10,
   },
   mobileBarSafe: {
     position: "absolute",
