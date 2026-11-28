@@ -53,6 +53,7 @@ export function useProtectedRoute() {
         segments[0] !== 'candidate' && 
         segments[0] !== 'unit-profile' && 
         !inJudgeGroup && 
+        segments[0] !== 'announcer' &&
         segments[0] !== 'notifications'
       ) {
         router.replace('/(auth)/login');

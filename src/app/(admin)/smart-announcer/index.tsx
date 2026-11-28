@@ -1,620 +1,1709 @@
-import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, ActivityIndicator, Pressable, ScrollView, Alert, TouchableOpacity } from 'react-native';
+import React, { useMemo, useState } from 'react';
+import {
+  ActivityIndicator,
+  Linking,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
+} from 'react-native';
 import { Stack } from 'expo-router';
-import { RefreshCcw, Radio, Trophy, CheckCircle, QrCode, Copy, Share, ExternalLink, X, Users, Award } from 'lucide-react-native';
-import { Modal, Platform } from 'react-native';
-import QRCode from 'react-native-qrcode-svg';
-import { SsfButton } from '@/components/ui/SsfButton';
-import { supabase } from '@/core/config/supabase';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Eraser,
+  ExternalLink,
+  Eye,
+  Link2,
+  Radio,
+  RefreshCcw,
+  Send,
+  Sparkles,
+  Trophy,
+  Users,
+  User as UserIcon,
+  X,
+} from 'lucide-react-native';
+import { ui } from '@/constants/designSystem';
 import { useAuthStore } from '@/core/store/authStore';
 import { useFestival } from '@/core/hooks/useFestival';
-import { ui } from '@/constants/designSystem';
-import { useCodeLetterUpdates } from '@/core/hooks/useCodeLetterUpdates';
+import { useSmartAnnouncer } from '@/core/hooks/useSmartAnnouncer';
+import {
+  PendingAnnouncerItem,
+  planAnnouncerSet,
+} from '@/services/smartAnnouncerEngine';
+import { smartAnnouncerService } from '@/services/smartAnnouncerService';
+import {
+  AnnouncerConfirmModal,
+  ItemPreviewModal,
+  SmartAnnouncerErrorBoundary,
+} from '@/components/announcer/SmartAnnouncerModals';
 
+type ConfirmState = {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  tone: 'primary' | 'warning' | 'danger';
+  action: () => Promise<void>;
+} | null;
 
-interface StrategicResult {
-  result_id: string;
-  item_name: string;
-  suspense_score: number;
-  recommended_order: number;
-  new_1st_points: number;
-  new_2nd_points: number;
-  new_3rd_points: number;
-  leader_name: string;
-  is_public: boolean;
-}
+type ToastState = {
+  type: 'success' | 'error' | 'info';
+  text: string;
+} | null;
 
-export default function SmartAnnouncerPage() {
+const PRESET_SET_SIZES = [3, 5, 10];
+
+function SmartAnnouncerContent() {
   const { user, tenant_id } = useAuthStore();
   const { useActiveFestival } = useFestival();
   const { data: currentFestival, isLoading: festivalLoading } = useActiveFestival();
-  const [results, setResults] = useState<StrategicResult[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [publishing, setPublishing] = useState<string | null>(null);
-  const [isTokenModalOpen, setIsTokenModalOpen] = useState(false);
-  const [announcerToken, setAnnouncerToken] = useState<string | null>(null);
-  const [generatingToken, setGeneratingToken] = useState(false);
 
-  // Detail Modal State
-  const [isDetailsModalOpen, setIsDetailsModalOpen] = useState(false);
-  const [loadingDetails, setLoadingDetails] = useState(false);
-  const [detailedResults, setDetailedResults] = useState<any[]>([]);
-  const [selectedItemName, setSelectedItemName] = useState('');
-  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
-  useCodeLetterUpdates(isDetailsModalOpen && currentFestival?.id ? `festival:${currentFestival.id}` : null, async () => {
-    if (isDetailsModalOpen && selectedItemId) await fetchDetailedResults(selectedItemId, selectedItemName);
-  });
+  const {
+    snapshot,
+    isLoading,
+    isFetching,
+    error,
+    syncSnapshot,
+    announceMutation,
+    clearQueueMutation,
+    saveActiveSetMutation,
+  } = useSmartAnnouncer(tenant_id, currentFestival?.id);
 
-  // Team Filter State
-  const [teams, setTeams] = useState<string[]>([]);
-  const [selectedFilterTeam, setSelectedFilterTeam] = useState<string>('All');
+  // Manual team switch only — no auto-rotate.
+  const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
+  const [setSize, setSetSize] = useState<number>(5);
+  const [customSetSizeText, setCustomSetSizeText] = useState<string>('5');
+  const [showAllRemaining, setShowAllRemaining] = useState<boolean>(false);
 
-  const fetchDetailedResults = async (itemId: string, itemName: string) => {
-    setSelectedItemId(itemId);
-    setIsDetailsModalOpen(true);
-    setLoadingDetails(true);
-    setSelectedItemName(itemName);
+  // UI Modals & Feedback
+  const [previewItem, setPreviewItem] = useState<PendingAnnouncerItem | null>(null);
+  const [confirmState, setConfirmState] = useState<ConfirmState>(null);
+  const [toast, setToast] = useState<ToastState>(null);
+
+  // Existing Announcer Link Modal
+  const [isLinkModalOpen, setIsLinkModalOpen] = useState<boolean>(false);
+  const [loadingLink, setLoadingLink] = useState<boolean>(false);
+  const [announcerLinkData, setAnnouncerLinkData] = useState<{ token: string; url: string } | null>(
+    null,
+  );
+
+  const showToast = (type: 'success' | 'error' | 'info', text: string) => {
+    setToast({ type, text });
+  };
+
+  const selectedTeamName = useMemo(() => {
+    if (!selectedTeamId || !snapshot) return null;
+    return (
+      snapshot.teams.find((t) => t.id === selectedTeamId)?.name ||
+      snapshot.overall_standings.find((s) => s.organisation_id === selectedTeamId)
+        ?.organisation_name ||
+      null
+    );
+  }, [selectedTeamId, snapshot]);
+
+  // 100% local in-memory calculation (0 Supabase calls when switching teams / set size).
+  const plan = useMemo(() => {
+    if (!snapshot) return null;
+    return planAnnouncerSet(snapshot.overall_standings, snapshot.pending_items, {
+      selectedTeamId,
+      selectedTeamName,
+      setSize,
+    });
+  }, [snapshot, selectedTeamId, selectedTeamName, setSize]);
+
+  const activeSetSynced = useMemo(() => {
+    if (!snapshot || !plan || plan.items.length === 0) return false;
+    const activeIds = snapshot.queue_state.active_set_item_ids;
+    if (activeIds.length !== plan.items.length) return false;
+    return plan.items.every((entry, idx) => entry.item.item_id === activeIds[idx]);
+  }, [snapshot, plan]);
+
+  const handleOpenAnnouncerLink = async () => {
+    if (!tenant_id || !currentFestival?.id) return;
+    setIsLinkModalOpen(true);
+    if (announcerLinkData) return;
+    setLoadingLink(true);
     try {
-      const { data, error } = await supabase
-        .from('results')
-        .select(`
-          rank, 
-          grade, 
-          points_awarded, 
-          items!inner(item_name_ml, category_codes), 
-          registrations!inner(code_letter, participants:participants!registrations_participant_id_fkey(name), leader:participants!registrations_group_leader_participant_id_fkey(name), organisations(name))
-        `)
-        .eq('item_id', itemId)
-        .order('rank', { ascending: true, nullsFirst: false })
-        .order('total_score', { ascending: false });
-      
-      if (error) throw error;
-      setDetailedResults(data || []);
-    } catch (err) {
-      console.error('Error fetching details:', err);
-      Alert.alert('Error', 'Could not fetch detailed results.');
+      const linkInfo = await smartAnnouncerService.getOrCreateAnnouncerLink(
+        tenant_id,
+        currentFestival.id,
+        user?.id,
+      );
+      setAnnouncerLinkData(linkInfo);
+    } catch (e: any) {
+      showToast('error', e?.message || 'Could not load announcer link.');
     } finally {
-      setLoadingDetails(false);
+      setLoadingLink(false);
     }
   };
 
-  
-  const handleGenerateToken = async () => {
-    if (!currentFestival?.id || !tenant_id) return;
-    setGeneratingToken(true);
+  const handleCopyLink = async () => {
+    if (!announcerLinkData?.url) return;
     try {
-      // Check if active token exists
-      const { data: existing } = await supabase
-        .from('announcer_tokens')
-        .select('token')
-        .eq('festival_id', currentFestival.id)
-        .eq('is_active', true)
-        .single();
-        
-      if (existing?.token) {
-        setAnnouncerToken(existing.token);
+      if (Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(announcerLinkData.url);
+        showToast('success', 'Announcer link copied to clipboard.');
       } else {
-        // Generate new token (6 chars)
-        const newToken = Math.random().toString(36).substring(2, 8).toUpperCase();
-        const { error } = await supabase
-          .from('announcer_tokens')
-          .insert({
-            tenant_id,
-            festival_id: currentFestival.id,
-            token: newToken,
-            created_by: user?.id
-          });
-        if (error) throw error;
-        setAnnouncerToken(newToken);
+        showToast('info', announcerLinkData.url);
       }
-    } catch (err) {
-      console.error(err);
-      Alert.alert("Error", "Could not generate announcer token.");
-    } finally {
-      setGeneratingToken(false);
+    } catch {
+      showToast('info', announcerLinkData.url);
     }
   };
 
-  const openTokenModal = () => {
-    setIsTokenModalOpen(true);
-    handleGenerateToken();
+  const handleSetSizeChange = (nextSize: number) => {
+    const clamped = Math.max(1, Math.min(20, Math.floor(nextSize || 5)));
+    setSetSize(clamped);
+    setCustomSetSizeText(String(clamped));
   };
 
-  const fetchQueue = async () => {
-    if (!currentFestival || !tenant_id) { setLoading(false); return; }
-    setLoading(true);
+  const handleSetToAnnouncer = async () => {
+    if (!plan || plan.items.length === 0) {
+      showToast('info', 'No pending items in this set to send to the announcer link.');
+      return;
+    }
     try {
-      const { data, error } = await supabase.rpc('get_strategic_publish_order', {
-        p_festival_id: currentFestival.id,
-        p_tenant_id: tenant_id
-      });
-      if (error) throw error;
-      setResults(data || []);
-    } catch (err: any) {
-      console.error('Error fetching queue:', err);
-      Alert.alert("Error", "Could not fetch the smart queue. Please check if the Suspense RPC is deployed.");
-    } finally {
-      setLoading(false);
+      const itemIds = plan.items.map((entry) => entry.item.item_id);
+      await saveActiveSetMutation.mutateAsync(itemIds);
+      showToast(
+        'success',
+        `${itemIds.length} competitions set on the Announcer Link. Open or share the link anytime.`,
+      );
+    } catch (e: any) {
+      showToast('error', e?.message || 'Failed to update the Announcer Link queue.');
     }
   };
 
-  const fetchTeams = async () => {
-    if (!tenant_id) return;
-    try {
-      const { data, error } = await supabase.from('organisations').select('name').eq('tenant_id', tenant_id).order('name');
-      if (data) setTeams(data.map(t => t.name));
-    } catch (e) {
-      console.error('Error fetching teams:', e);
-    }
+  const requestAnnounceSingle = (item: PendingAnnouncerItem) => {
+    const label = item.item_name_ml || item.item_name;
+    setConfirmState({
+      title: 'Announce Competition Result',
+      message: `Make "${label}" visible on the public leaderboard and update overall team points immediately?`,
+      confirmLabel: 'Announce Now',
+      tone: 'primary',
+      action: async () => {
+        await announceMutation.mutateAsync([item.item_id]);
+        setPreviewItem(null);
+        showToast('success', `"${label}" announced! Overall standings updated locally.`);
+      },
+    });
   };
 
-  useEffect(() => {
-    fetchQueue();
-    fetchTeams();
-  }, [currentFestival]);
+  const requestAnnounceFullSet = () => {
+    if (!plan || plan.items.length === 0) return;
+    const itemIds = plan.items.map((entry) => entry.item.item_id);
+    setConfirmState({
+      title: `Announce ${itemIds.length}-Competition Set`,
+      message: `Publish all ${itemIds.length} competitions in this planned set to the public leaderboard in a single batch?`,
+      confirmLabel: `Announce Set (${itemIds.length})`,
+      tone: 'primary',
+      action: async () => {
+        await announceMutation.mutateAsync(itemIds);
+        showToast(
+          'success',
+          `${itemIds.length} competitions announced in one batch! Standings updated locally.`,
+        );
+      },
+    });
+  };
 
-  const displayedResults = selectedFilterTeam === 'All' 
-    ? results 
-    : results.filter(r => r.leader_name === selectedFilterTeam);
+  const requestCleanQueue = () => {
+    if (!snapshot) return;
+    const pendingIds = snapshot.pending_items.map((item) => item.item_id);
+    setConfirmState({
+      title: 'Clean Smart Announcer Page',
+      message:
+        'This removes all current pending items from the Smart Announcer page ONLY. Main Results, scores, and Public Leaderboard data will NOT be touched. Only newly published results after this reset will appear here.',
+      confirmLabel: 'Clean Queue',
+      tone: 'warning',
+      action: async () => {
+        await clearQueueMutation.mutateAsync({
+          dismissItemIds: pendingIds,
+          resetCutoff: true,
+        });
+        showToast(
+          'success',
+          'Smart Announcer queue cleaned. Main Results were not modified.',
+        );
+      },
+    });
+  };
 
-  
-  const handlePublish = async (resultId: string, itemName: string) => {
-    Alert.alert(
-      "Publish Result",
-      `Are you sure you want to publish the result for ${itemName}? This will immediately update the public leaderboard.`,
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Publish",
-          style: "default",
-          onPress: async () => {
-            setPublishing(resultId);
-            try {
-              const { error } = await supabase
-                .from('results')
-                .update({ public_visible: true, published_at: new Date().toISOString() })
-                .eq('item_id', resultId);
-              
-              if (error) throw error;
-              
-              Alert.alert("Success", "Result published successfully!");
-              fetchQueue();
-            } catch (err) {
-              console.error(err);
-              Alert.alert("Error", "Failed to publish result.");
-            } finally {
-              setPublishing(null);
-            }
-          }
-        }
-      ]
+  const requestDismissSingle = (item: PendingAnnouncerItem) => {
+    const label = item.item_name_ml || item.item_name;
+    setConfirmState({
+      title: 'Remove from Smart Announcer',
+      message: `Hide "${label}" from the Smart Announcer queue? The actual result in Main Results will remain completely untouched.`,
+      confirmLabel: 'Remove from View',
+      tone: 'warning',
+      action: async () => {
+        await clearQueueMutation.mutateAsync({
+          dismissItemIds: [item.item_id],
+          resetCutoff: false,
+        });
+        showToast('info', `"${label}" removed from Smart Announcer view.`);
+      },
+    });
+  };
+
+  const busy =
+    announceMutation.isPending ||
+    clearQueueMutation.isPending ||
+    saveActiveSetMutation.isPending;
+
+  if (festivalLoading || (isLoading && !snapshot)) {
+    return (
+      <View style={styles.centerScreen}>
+        <ActivityIndicator size="large" color={ui.colors.primary} />
+        <Text style={styles.loaderText}>Loading Smart Announcer snapshot...</Text>
+      </View>
     );
-  };
+  }
 
-  const handleHide = async (resultId: string, itemName: string) => {
-    Alert.alert(
-      "Hide Result",
-      `Are you sure you want to hide the result for ${itemName} from the public leaderboard?`,
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Hide",
-          style: "destructive",
-          onPress: async () => {
-            setPublishing(resultId);
-            try {
-              const { error } = await supabase
-                .from('results')
-                .update({ public_visible: false })
-                .eq('item_id', resultId);
-              
-              if (error) throw error;
-              
-              Alert.alert("Success", "Result hidden successfully!");
-              fetchQueue();
-            } catch (err) {
-              console.error(err);
-              Alert.alert("Error", "Failed to hide result.");
-            } finally {
-              setPublishing(null);
-            }
-          }
-        }
-      ]
+  if (!currentFestival) {
+    return (
+      <View style={styles.centerScreen}>
+        <Radio size={44} color={ui.colors.textSubtle} />
+        <Text style={styles.emptyTitle}>No Active Festival</Text>
+        <Text style={styles.emptySubtitle}>
+          Activate a festival in Settings to plan Smart Announcer sets.
+        </Text>
+      </View>
     );
-  };
-  
+  }
 
   return (
     <>
       <Stack.Screen options={{ title: 'Smart Announcer' }} />
-      <ScrollView contentContainerStyle={styles.container}>
-        <View style={styles.header}>
-          <View>
-            <Text style={styles.title}>Smart Announcer Queue</Text>
-            <Text style={styles.subtitle}>Strategically publish results to maintain leaderboard suspense</Text>
+      <ScrollView style={styles.pageBg} contentContainerStyle={styles.container}>
+        {/* Header Card */}
+        <View style={styles.headerCard}>
+          <View style={styles.headerTitleGroup}>
+            <View style={styles.headerBadgeRow}>
+              <View style={styles.livePill}>
+                <Radio size={13} color={ui.colors.primary} />
+                <Text style={styles.livePillText}>
+                  {currentFestival.custom_name || 'Active Festival'}
+                </Text>
+              </View>
+              <View style={styles.countPill}>
+                <Text style={styles.countPillText}>
+                  {snapshot?.pending_items.length ?? 0} Pending
+                </Text>
+              </View>
+            </View>
+            <Text style={styles.pageTitle}>Smart Announcer</Text>
+            <Text style={styles.pageSubtitle}>
+              Plan suspenseful {setSize}-item sets from live overall standings — zero repeated server calls.
+            </Text>
           </View>
-          <TouchableOpacity 
-            style={[styles.refreshBtn, loading && styles.disabledBtn]} 
-            onPress={fetchQueue}
-            disabled={loading}
-          >
-            <RefreshCcw size={20} color="white" />
-            <Text style={styles.refreshText}>Recalculate</Text>
-          </TouchableOpacity>
+
+          <View style={styles.headerActions}>
+            <TouchableOpacity
+              style={[styles.secondaryBtn, isFetching && styles.disabledBtn]}
+              onPress={() => syncSnapshot()}
+              disabled={isFetching}
+            >
+              <RefreshCcw size={15} color={ui.colors.text} />
+              <Text style={styles.secondaryBtnText}>
+                {isFetching ? 'Syncing...' : 'Sync Results'}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.secondaryBtn}
+              onPress={handleOpenAnnouncerLink}
+            >
+              <Link2 size={15} color={ui.colors.primary} />
+              <Text style={[styles.secondaryBtnText, { color: ui.colors.primary }]}>
+                Announcer Link
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[
+                styles.cleanBtn,
+                (!snapshot || snapshot.pending_items.length === 0) && styles.disabledBtn,
+              ]}
+              onPress={requestCleanQueue}
+              disabled={!snapshot || snapshot.pending_items.length === 0 || busy}
+            >
+              <Eraser size={15} color="#B45309" />
+              <Text style={styles.cleanBtnText}>Clean Queue</Text>
+            </TouchableOpacity>
+          </View>
         </View>
 
-        {/* Team Filter */}
-        {teams.length > 0 && (
-          <View style={{ marginVertical: 16 }}>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 12, paddingBottom: 8 }}>
-              <TouchableOpacity 
-                style={{ paddingHorizontal: 16, paddingVertical: 8, borderRadius: 20, backgroundColor: selectedFilterTeam === 'All' ? ui.colors.primary : '#f1f5f9' }} 
-                onPress={() => setSelectedFilterTeam('All')}
-              >
-                <Text style={{ fontWeight: '600', color: selectedFilterTeam === 'All' ? 'white' : '#475569' }}>All Teams</Text>
-              </TouchableOpacity>
-              {teams.map(team => (
-                <TouchableOpacity 
-                  key={team} 
-                  style={{ paddingHorizontal: 16, paddingVertical: 8, borderRadius: 20, backgroundColor: selectedFilterTeam === team ? ui.colors.primary : '#f1f5f9' }} 
-                  onPress={() => setSelectedFilterTeam(team)}
-                >
-                  <Text style={{ fontWeight: '600', color: selectedFilterTeam === team ? 'white' : '#475569' }}>{team}</Text>
-                </TouchableOpacity>
-              ))}
+        {/* Feedback / Error / Leaderboard Mode Notices */}
+        {error ? (
+          <View style={styles.errorBanner}>
+            <AlertTriangle size={16} color={ui.colors.danger} />
+            <Text style={styles.errorBannerText}>{error.message}</Text>
+          </View>
+        ) : null}
+
+        {snapshot?.leaderboard_settings.ranking_mode === 'LIMITED' &&
+        snapshot.leaderboard_settings.item_limit ? (
+          <View style={styles.infoBanner}>
+            <AlertTriangle size={15} color="#B45309" />
+            <Text style={styles.infoBannerText}>
+              Public Leaderboard is in LIMITED mode (first {snapshot.leaderboard_settings.item_limit}{' '}
+              items). Overall baseline reflects those limited items.
+            </Text>
+          </View>
+        ) : null}
+
+        {toast ? (
+          <View
+            style={[
+              styles.toastBanner,
+              toast.type === 'error'
+                ? styles.toastError
+                : toast.type === 'info'
+                  ? styles.toastInfo
+                  : styles.toastSuccess,
+            ]}
+          >
+            <Text
+              style={[
+                styles.toastText,
+                toast.type === 'error'
+                  ? { color: ui.colors.danger }
+                  : toast.type === 'info'
+                    ? { color: ui.colors.info }
+                    : { color: ui.colors.success },
+              ]}
+            >
+              {toast.text}
+            </Text>
+            <TouchableOpacity onPress={() => setToast(null)}>
+              <X size={16} color={ui.colors.textMuted} />
+            </TouchableOpacity>
+          </View>
+        ) : null}
+
+        {/* Live Overall Standings Strip */}
+        {snapshot && snapshot.overall_standings.length > 0 && (
+          <View style={styles.sectionCard}>
+            <View style={styles.sectionHeaderRow}>
+              <View style={styles.sectionTitleWrap}>
+                <Trophy size={16} color={ui.colors.primary} />
+                <Text style={styles.sectionTitle}>Current Overall Standings</Text>
+              </View>
+              <Text style={styles.sectionHint}>Matches Main Public Leaderboard</Text>
+            </View>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.standingsStrip}
+            >
+              {snapshot.overall_standings.map((team, idx) => {
+                const isSelected = selectedTeamId === team.organisation_id;
+                const delta = plan?.targetPointsByTeamId[team.organisation_id] ?? 0;
+                return (
+                  <TouchableOpacity
+                    key={team.organisation_id}
+                    style={[
+                      styles.standingChipCard,
+                      idx === 0 && styles.standingFirstCard,
+                      isSelected && styles.standingSelectedCard,
+                    ]}
+                    onPress={() =>
+                      setSelectedTeamId((prev) =>
+                        prev === team.organisation_id ? null : team.organisation_id,
+                      )
+                    }
+                  >
+                    <View style={styles.standingRankRow}>
+                      <Text
+                        style={[
+                          styles.standingRank,
+                          idx === 0 && { color: '#B45309' },
+                        ]}
+                      >
+                        #{idx + 1}
+                      </Text>
+                      {delta > 0 && (
+                        <View style={styles.deltaBadge}>
+                          <Text style={styles.deltaBadgeText}>+{delta}</Text>
+                        </View>
+                      )}
+                    </View>
+                    <Text style={styles.standingTeamName} numberOfLines={1}>
+                      {team.organisation_name}
+                    </Text>
+                    <Text style={styles.standingPoints}>{team.total_points} pts</Text>
+                  </TouchableOpacity>
+                );
+              })}
             </ScrollView>
           </View>
         )}
 
-        {loading ? (
-          <View style={styles.loader}>
-            <ActivityIndicator size="large" color={ui.colors.primary} />
-            <Text style={styles.loaderText}>Analyzing suspense impact...</Text>
-          </View>
-        ) : results.length === 0 ? (
-          <View style={styles.loader}>
-            <Radio size={48} color={ui.colors.textSubtle} />
-            <Text style={[styles.title, { marginTop: 16 }]}>Queue Empty</Text>
-            <Text style={styles.subtitle}>No pending results to announce. All approved results have been published.</Text>
-          </View>
-        ) : displayedResults.length === 0 ? (
-          <View style={styles.loader}>
-            <Radio size={48} color={ui.colors.textSubtle} />
-            <Text style={[styles.title, { marginTop: 16, color: '#b45309' }]}>No Matches Found</Text>
-            <Text style={styles.subtitle}>നിലവിൽ {selectedFilterTeam}-നെ ഒന്നാം സ്ഥാനത്ത് എത്തിക്കാൻ കഴിയുന്ന പബ്ലിഷ് ചെയ്യാത്ത മത്സര ഫലങ്ങൾ ലഭ്യമല്ല.</Text>
-          </View>
-        ) : (
-          <View style={styles.list}>
-            {displayedResults.map((res, index) => { if (res.is_public) return null;
-                const isTop = index === 0;
-                return (
-                  <View key={res.result_id} style={[styles.row, isTop && styles.topRow]}>
-                    <TouchableOpacity 
-                      style={{ flex: 1, flexDirection: 'row', gap: 16, flexWrap: 'wrap' }} 
-                      onPress={() => fetchDetailedResults(res.result_id, res.item_name)}
+        {/* Strategy & Manual Team Selection Card */}
+        {snapshot && (
+          <View style={styles.sectionCard}>
+            <View style={styles.controlsTopRow}>
+              <View style={{ flex: 1, minWidth: 220 }}>
+                <Text style={styles.sectionTitle}>Target Team Focus (Manual Switch)</Text>
+                <Text style={styles.sectionHint}>
+                  Select a team to build a {setSize}-item set that pushes it toward #1 with maximum suspense.
+                  Selection stays fixed until you switch it.
+                </Text>
+              </View>
+
+              <View style={styles.setSizeWrap}>
+                <Text style={styles.setSizeLabel}>Set Size:</Text>
+                {PRESET_SET_SIZES.map((sz) => (
+                  <TouchableOpacity
+                    key={sz}
+                    style={[styles.sizePill, setSize === sz && styles.sizePillActive]}
+                    onPress={() => handleSetSizeChange(sz)}
+                  >
+                    <Text
+                      style={[
+                        styles.sizePillText,
+                        setSize === sz && styles.sizePillTextActive,
+                      ]}
                     >
-                      <View style={styles.rowLeft}>
-                      {isTop && (
-                        <View style={styles.badgeSmall}>
-                          <Text style={styles.badgeTextSmall}>? Recommended Next</Text>
-                        </View>
-                      )}
-                      <Text style={styles.itemName}>{res.item_name}</Text>
-                      <Text style={styles.orderTextSmall}>Order: {res.recommended_order} � Suspense Score: {res.suspense_score}</Text>
-                    </View>
-                    
-                    <View style={styles.rowMiddle}>
-                      <Text style={styles.impactTitleSmall}>Projected Leaderboard</Text>
-                      <View style={styles.statsCompact}>
-                        <Text style={styles.statCompactText}><Trophy size={14} color="#fbbf24" /> 1st: {res.new_1st_points}</Text>
-                        <Text style={styles.statCompactText}><Trophy size={14} color="#64748b" /> 2nd: {res.new_2nd_points}</Text>
-                        <Text style={styles.statCompactText}><Trophy size={14} color="#b45309" /> 3rd: {res.new_3rd_points}</Text>
+                      {sz}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+                <TextInput
+                  value={customSetSizeText}
+                  onChangeText={(txt) => {
+                    const cleaned = txt.replace(/[^0-9]/g, '');
+                    setCustomSetSizeText(cleaned);
+                    const parsed = Number(cleaned);
+                    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 20) {
+                      setSetSize(parsed);
+                    }
+                  }}
+                  keyboardType="number-pad"
+                  maxLength={2}
+                  style={styles.sizeInput}
+                  accessibilityLabel="Custom set size"
+                />
+              </View>
+            </View>
+
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.teamChipsRow}
+            >
+              <TouchableOpacity
+                style={[
+                  styles.teamChip,
+                  selectedTeamId === null && styles.teamChipActive,
+                ]}
+                onPress={() => setSelectedTeamId(null)}
+              >
+                <Sparkles
+                  size={14}
+                  color={selectedTeamId === null ? '#FFFFFF' : ui.colors.primary}
+                />
+                <Text
+                  style={[
+                    styles.teamChipText,
+                    selectedTeamId === null && styles.teamChipTextActive,
+                  ]}
+                >
+                  All Teams (Auto Suspense)
+                </Text>
+              </TouchableOpacity>
+
+              {snapshot.teams.map((team) => {
+                const active = selectedTeamId === team.id;
+                return (
+                  <TouchableOpacity
+                    key={team.id}
+                    style={[styles.teamChip, active && styles.teamChipActive]}
+                    onPress={() => setSelectedTeamId(team.id)}
+                  >
+                    <Text
+                      style={[styles.teamChipText, active && styles.teamChipTextActive]}
+                    >
+                      {team.name}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          </View>
+        )}
+
+        {/* Empty Queue State */}
+        {snapshot && snapshot.pending_items.length === 0 ? (
+          <View style={styles.emptyCard}>
+            <Radio size={44} color={ui.colors.primary} />
+            <Text style={styles.emptyTitle}>Smart Announcer Queue is Clean</Text>
+            <Text style={styles.emptySubtitle}>
+              No pending unpublished-to-public items in the queue. Newly published results from
+              Schedule Results will appear here when you click Sync Results.
+            </Text>
+          </View>
+        ) : null}
+
+        {/* Planned 5-Item Set Summary + Orange Warning */}
+        {plan && plan.items.length > 0 ? (
+          <>
+            {plan.targetTeamId && !plan.reachable && plan.warningMessageMl ? (
+              <View style={styles.orangeWarningCard}>
+                <AlertTriangle size={22} color="#EA580C" style={{ marginTop: 2 }} />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.orangeWarningTitle}>
+                    1st Place Not Reachable in {plan.effectiveSetSize} Competitions
+                  </Text>
+                  <Text style={styles.orangeWarningBody}>{plan.warningMessageMl}</Text>
+                </View>
+              </View>
+            ) : null}
+
+            <View style={styles.summaryCard}>
+              <View style={styles.summaryTopRow}>
+                <View style={{ flex: 1, minWidth: 240 }}>
+                  <Text style={styles.summaryEyebrow}>
+                    {plan.targetTeamName
+                      ? `PLANNED ${plan.effectiveSetSize}-ITEM SET · FOCUS: ${plan.targetTeamName.toUpperCase()}`
+                      : `PLANNED ${plan.effectiveSetSize}-ITEM SUSPENSE SET`}
+                  </Text>
+                  <Text style={styles.summaryHeadline}>
+                    {plan.targetTeamName
+                      ? plan.reachable
+                        ? `${plan.targetTeamName} reaches #1 after these ${plan.effectiveSetSize} competitions`
+                        : `${plan.targetTeamName} reaches max #${plan.bestPossibleRank} after these ${plan.effectiveSetSize} competitions`
+                      : `Top-2 gap after set: ${plan.gap12} pts · Suspense Score: ${plan.suspenseScore}`}
+                  </Text>
+                </View>
+
+                <View style={styles.summaryActions}>
+                  <TouchableOpacity
+                    style={[
+                      styles.setLinkBtn,
+                      activeSetSynced && styles.setLinkBtnSynced,
+                      busy && styles.disabledBtn,
+                    ]}
+                    onPress={handleSetToAnnouncer}
+                    disabled={busy}
+                  >
+                    {saveActiveSetMutation.isPending ? (
+                      <ActivityIndicator size="small" color={ui.colors.primary} />
+                    ) : (
+                      <>
+                        <Send size={15} color={ui.colors.primary} />
+                        <Text style={styles.setLinkBtnText}>
+                          {activeSetSynced ? 'Active on Announcer Link' : 'Set to Announcer'}
+                        </Text>
+                      </>
+                    )}
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[styles.announceSetBtn, busy && styles.disabledBtn]}
+                    onPress={requestAnnounceFullSet}
+                    disabled={busy}
+                  >
+                    {announceMutation.isPending ? (
+                      <ActivityIndicator size="small" color="#FFFFFF" />
+                    ) : (
+                      <>
+                        <CheckCircle2 size={16} color="#FFFFFF" />
+                        <Text style={styles.announceSetBtnText}>
+                          Announce Full Set ({plan.items.length})
+                        </Text>
+                      </>
+                    )}
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              {/* Projected Top 3 */}
+              <View style={styles.projectedGrid}>
+                {plan.projectedTop3.map((team, idx) => (
+                  <View key={team.organisation_id} style={styles.projectedMiniCard}>
+                    <Text style={styles.projectedRankLabel}>Projected #{idx + 1}</Text>
+                    <Text style={styles.projectedTeamName} numberOfLines={1}>
+                      {team.organisation_name}
+                    </Text>
+                    <Text style={styles.projectedPts}>{team.total_points} pts</Text>
+                  </View>
+                ))}
+              </View>
+            </View>
+
+            {/* Planned Set Items */}
+            <View style={styles.listGap}>
+              {plan.items.map((planned) => {
+                const { item } = planned;
+                return (
+                  <View
+                    key={item.item_id}
+                    style={[
+                      styles.itemCard,
+                      planned.stepNumber === 1 && styles.itemCardPrimary,
+                    ]}
+                  >
+                    <View style={styles.itemCardTop}>
+                      <View style={styles.stepBadge}>
+                        <Text style={styles.stepBadgeText}>#{planned.stepNumber}</Text>
                       </View>
-                      <Text style={styles.leaderTextSmall}>
-                        Leader: <Text style={styles.leaderHighlight}>{res.leader_name}</Text>
-                      </Text>
+                      <View style={{ flex: 1 }}>
+                        <View style={styles.itemTitleRow}>
+                          <Text style={styles.itemTitle}>
+                            {item.item_name_ml || item.item_name}
+                          </Text>
+                          {planned.stepNumber === 1 && (
+                            <View style={styles.recommendedPill}>
+                              <Text style={styles.recommendedPillText}>Recommended Next</Text>
+                            </View>
+                          )}
+                          {planned.leadChangedAtStep && (
+                            <View style={styles.leadChangePill}>
+                              <Text style={styles.leadChangePillText}>Lead Change</Text>
+                            </View>
+                          )}
+                        </View>
+                        {item.item_name_ml &&
+                        item.item_name &&
+                        item.item_name_ml !== item.item_name ? (
+                          <Text style={styles.itemSubtitle}>{item.item_name}</Text>
+                        ) : null}
+
+                        <View style={styles.itemMetaChips}>
+                          {item.item_code ? (
+                            <View style={styles.metaChip}>
+                              <Text style={styles.metaChipText}>{item.item_code}</Text>
+                            </View>
+                          ) : null}
+                          <View style={styles.metaChip}>
+                            {item.is_group ? (
+                              <Users size={11} color={ui.colors.primary} style={{ marginRight: 4 }} />
+                            ) : (
+                              <UserIcon size={11} color={ui.colors.primary} style={{ marginRight: 4 }} />
+                            )}
+                            <Text style={styles.metaChipText}>
+                              {item.is_group ? 'Group' : 'Individual'}
+                            </Text>
+                          </View>
+                          {item.category_codes.map((code) => (
+                            <View key={code} style={styles.metaChip}>
+                              <Text style={styles.metaChipText}>{code.toUpperCase()}</Text>
+                            </View>
+                          ))}
+                          {plan.targetTeamId && planned.targetTeamDelta > 0 ? (
+                            <View style={styles.targetDeltaChip}>
+                              <Text style={styles.targetDeltaChipText}>
+                                {plan.targetTeamName}: +{planned.targetTeamDelta} pts
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+                      </View>
+
+                      <TouchableOpacity
+                        style={styles.dismissBtn}
+                        onPress={() => requestDismissSingle(item)}
+                        disabled={busy}
+                        accessibilityLabel="Dismiss from Smart Announcer"
+                      >
+                        <X size={16} color={ui.colors.textMuted} />
+                      </TouchableOpacity>
                     </View>
 
-                    </TouchableOpacity>
+                    <View style={styles.itemCardBottom}>
+                      <View style={styles.stepImpactBox}>
+                        <Text style={styles.stepImpactLabel}>
+                          After #{planned.stepNumber}: Leader{' '}
+                          <Text style={{ fontFamily: 'Poppins_700Bold', color: ui.colors.text }}>
+                            {planned.projectedLeaderName}
+                          </Text>
+                          {' · '}Top-2 Gap {planned.stepGap12} pts
+                          {planned.targetRankAfterStep
+                            ? ` · ${plan.targetTeamName} #${planned.targetRankAfterStep}`
+                            : ''}
+                        </Text>
+                        <View style={styles.stepTop3Row}>
+                          {planned.projectedTop3.map((t, idx) => (
+                            <Text key={t.organisation_id} style={styles.stepTop3Text}>
+                              {idx + 1}. {t.organisation_name} ({t.total_points})
+                            </Text>
+                          ))}
+                        </View>
+                      </View>
 
-                    <View style={styles.rowRight}>
-                      <TouchableOpacity 
-                        style={[styles.publishBtnSmall, publishing === res.result_id && styles.disabledBtn]}
-                        onPress={() => handlePublish(res.result_id, res.item_name)}
-                        disabled={publishing === res.result_id}
-                      >
-                        {publishing === res.result_id ? (
-                          <ActivityIndicator size="small" color="white" />
-                        ) : (
-                          <>
-                            <CheckCircle size={16} color="white" />
-                            <Text style={styles.publishTextSmall}>Announce</Text>
-                          </>
-                        )}
-                      </TouchableOpacity>
+                      <View style={styles.itemActions}>
+                        <TouchableOpacity
+                          style={styles.previewBtn}
+                          onPress={() => setPreviewItem(item)}
+                        >
+                          <Eye size={15} color={ui.colors.text} />
+                          <Text style={styles.previewBtnText}>Preview</Text>
+                        </TouchableOpacity>
+
+                        <TouchableOpacity
+                          style={[styles.announceBtn, busy && styles.disabledBtn]}
+                          onPress={() => requestAnnounceSingle(item)}
+                          disabled={busy}
+                        >
+                          <CheckCircle2 size={15} color="#FFFFFF" />
+                          <Text style={styles.announceBtnText}>Announce</Text>
+                        </TouchableOpacity>
+                      </View>
                     </View>
                   </View>
                 );
               })}
-          </View>
-        )}
-      
-      {/* Result Details Modal */}
-      <Modal visible={isDetailsModalOpen} transparent animationType="fade">
-        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
-          <View style={{ width: '100%', maxWidth: 500, backgroundColor: 'white', borderRadius: 16, padding: 0, maxHeight: '80%' }}>
-            
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', padding: 20, borderBottomWidth: 1, borderBottomColor: '#f1f5f9' }}>
-              <View>
-                <Text style={{ fontSize: 20, fontWeight: '700', color: '#1e293b' }}>{selectedItemName}</Text>
-                <Text style={{ fontSize: 13, color: '#64748b' }}>Detailed Results Preview</Text>
-              </View>
-              <TouchableOpacity onPress={() => setIsDetailsModalOpen(false)}>
-                <X size={24} color="#64748b" />
-              </TouchableOpacity>
             </View>
 
-            {loadingDetails ? (
-              <View style={{ padding: 48, alignItems: 'center' }}>
-                <ActivityIndicator size="large" color="#0f766e" />
-                <Text style={{ marginTop: 16, color: '#64748b' }}>Loading details...</Text>
-              </View>
-            ) : (
-              <ScrollView style={{ padding: 20 }}>
-                {detailedResults.map((r, i) => (
-                  <View key={i} style={{ 
-                    flexDirection: 'row', 
-                    padding: 16, 
-                    backgroundColor: i === 0 ? '#f0fdf4' : i === 1 ? '#f8fafc' : i === 2 ? '#fffbeb' : '#ffffff',
-                    borderWidth: 1,
-                    borderColor: i === 0 ? '#bbf7d0' : '#e2e8f0',
-                    borderRadius: 12,
-                    marginBottom: 12
-                  }}>
-                    <View style={{ marginRight: 16, alignItems: 'center', justifyContent: 'center', width: 40 }}>
-                      {r.rank ? (
-                        <>
-                          <Award size={24} color={r.rank === 1 ? '#eab308' : r.rank === 2 ? '#94a3b8' : '#cd7f32'} />
-                          <Text style={{ fontWeight: '800', fontSize: 16, color: '#1e293b' }}>{r.rank}</Text>
-                        </>
-                      ) : (
-                        <Text style={{ fontWeight: '600', fontSize: 14, color: '#94a3b8' }}>-</Text>
-                      )}
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Text style={{ fontWeight: '700', fontSize: 16, color: '#1e293b', marginBottom: 4 }}>
-                        {Array.isArray(r.registrations?.participants) 
-                          ? r.registrations.participants.map((p: any) => p.name).join(', ') 
-                          : r.registrations?.participants?.name || r.registrations?.leader?.name || r.registrations?.organisations?.name || 'Unknown'}
-                      </Text>
-                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-                        <Text style={{ fontSize: 13, color: '#64748b', fontWeight: '500' }}>
-                          Code: {r.registrations?.code_letter || 'N/A'}
-                        </Text>
-                        <Text style={{ fontSize: 13, color: '#64748b' }}>•</Text>
-                        <Text style={{ fontSize: 13, color: '#0f766e', fontWeight: '600' }}>
-                          {r.registrations?.organisations?.name || 'Unknown Team'}
-                        </Text>
-                        {r.grade && (
-                          <>
-                            <Text style={{ fontSize: 13, color: '#64748b' }}>•</Text>
-                            <Text style={{ fontSize: 13, fontWeight: '700', color: '#1e293b' }}>Grade {r.grade}</Text>
-                          </>
-                        )}
-                        {r.items?.category_codes && (
-                          <>
-                            <Text style={{ fontSize: 13, color: '#64748b' }}>•</Text>
-                            <Text style={{ fontSize: 13, color: '#64748b' }}>
-                              {Array.isArray(r.items.category_codes) ? r.items.category_codes.join(', ') : String(r.items.category_codes)}
-                            </Text>
-                          </>
-                        )}
+            {/* Remaining Pending Items (outside the planned set) */}
+            {plan.remainingItems.length > 0 && (
+              <View style={styles.sectionCard}>
+                <TouchableOpacity
+                  style={styles.collapseHeader}
+                  onPress={() => setShowAllRemaining((v) => !v)}
+                >
+                  <Text style={styles.sectionTitle}>
+                    Other Pending Competitions ({plan.remainingItems.length})
+                  </Text>
+                  {showAllRemaining ? (
+                    <ChevronUp size={18} color={ui.colors.textMuted} />
+                  ) : (
+                    <ChevronDown size={18} color={ui.colors.textMuted} />
+                  )}
+                </TouchableOpacity>
+
+                {showAllRemaining && (
+                  <View style={{ marginTop: 12, gap: 10 }}>
+                    {plan.remainingItems.map((item) => (
+                      <View key={item.item_id} style={styles.remainingRow}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.remainingTitle}>
+                            {item.item_name_ml || item.item_name}
+                          </Text>
+                          <Text style={styles.remainingSub}>
+                            {item.item_code ? `${item.item_code} · ` : ''}
+                            {item.is_group ? 'Group' : 'Individual'}
+                          </Text>
+                        </View>
+                        <View style={styles.itemActions}>
+                          <TouchableOpacity
+                            style={styles.previewBtn}
+                            onPress={() => setPreviewItem(item)}
+                          >
+                            <Eye size={14} color={ui.colors.text} />
+                            <Text style={styles.previewBtnText}>Preview</Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            style={[styles.announceBtn, busy && styles.disabledBtn]}
+                            onPress={() => requestAnnounceSingle(item)}
+                            disabled={busy}
+                          >
+                            <CheckCircle2 size={14} color="#FFFFFF" />
+                            <Text style={styles.announceBtnText}>Announce</Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            style={styles.dismissBtn}
+                            onPress={() => requestDismissSingle(item)}
+                            disabled={busy}
+                          >
+                            <X size={15} color={ui.colors.textMuted} />
+                          </TouchableOpacity>
+                        </View>
                       </View>
-                    </View>
+                    ))}
                   </View>
-                ))}
-                {detailedResults.length === 0 && (
-                  <Text style={{ textAlign: 'center', color: '#64748b', padding: 20 }}>No result records found.</Text>
                 )}
-              </ScrollView>
-            )}
-          </View>
-        </View>
-      </Modal>
-
-      {/* QR Code Modal */}
-      <Modal visible={isTokenModalOpen} transparent animationType="slide">
-        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
-          <View style={{ width: '100%', maxWidth: 400, backgroundColor: 'white', borderRadius: 16, padding: 24 }}>
-            <Text style={{ fontSize: 20, fontFamily: 'Poppins_900Black', color: '#1e293b', marginBottom: 16 }}>Announcer Access</Text>
-            
-            {generatingToken ? (
-              <ActivityIndicator size="large" color="#0f766e" style={{ marginVertical: 32 }} />
-            ) : announcerToken ? (
-              <View style={{ alignItems: 'center' }}>
-                <View style={{ padding: 16, backgroundColor: 'white', borderRadius: 12, borderWidth: 1, borderColor: '#e2e8f0', marginBottom: 16 }}>
-                  <QRCode
-                    value={typeof window !== 'undefined' ? `${window.location.origin}/announcer/${announcerToken}` : `https://sahi-app.com/announcer/${announcerToken}`}
-                    size={160}
-                    color="#0f766e"
-                    backgroundColor="white"
-                  />
-                </View>
-                <Text style={{ fontFamily: 'Poppins_400Regular', fontSize: 12, color: '#64748b', textTransform: 'uppercase', letterSpacing: 1 }}>Access Code</Text>
-                <Text style={{ fontFamily: 'Poppins_900Black', fontSize: 28, color: '#0f766e', letterSpacing: 4, marginBottom: 24 }}>{announcerToken}</Text>
-                
-                <Text style={{ fontFamily: 'Poppins_400Regular', fontSize: 12, color: '#64748b', textAlign: 'center', marginBottom: 24 }}>
-                  Scan this QR code or use the link to access the Announcer Portal. No login required.
-                </Text>
               </View>
-            ) : null}
-            
-            <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
-              <SsfButton label="Close" variant="outline" onPress={() => setIsTokenModalOpen(false)} />
-            </View>
-          </View>
-        </View>
-      </Modal>
-  
-</ScrollView>
+            )}
+          </>
+        ) : null}
+
+        {/* Existing Announcer Link Modal (No QR bloat) */}
+        <Modal
+          visible={isLinkModalOpen}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setIsLinkModalOpen(false)}
+        >
+          <Pressable
+            style={styles.modalOverlay}
+            onPress={() => setIsLinkModalOpen(false)}
+          >
+            <Pressable style={styles.linkModalCard} onPress={() => {}}>
+              <View style={styles.linkModalHeader}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.linkModalTitle}>Stage Announcer Link</Text>
+                  <Text style={styles.linkModalSub}>
+                    Share this existing link with your stage announcer (no login needed).
+                  </Text>
+                </View>
+                <TouchableOpacity onPress={() => setIsLinkModalOpen(false)}>
+                  <X size={20} color={ui.colors.textMuted} />
+                </TouchableOpacity>
+              </View>
+
+              {loadingLink ? (
+                <ActivityIndicator
+                  size="large"
+                  color={ui.colors.primary}
+                  style={{ marginVertical: 28 }}
+                />
+              ) : announcerLinkData ? (
+                <View style={{ gap: 14 }}>
+                  <View style={styles.tokenBox}>
+                    <Text style={styles.tokenBoxLabel}>Access Code</Text>
+                    <Text style={styles.tokenBoxValue}>{announcerLinkData.token}</Text>
+                  </View>
+
+                  <View style={styles.urlBox}>
+                    <Text style={styles.urlBoxText} selectable>
+                      {announcerLinkData.url}
+                    </Text>
+                  </View>
+
+                  <View style={styles.linkModalActions}>
+                    <TouchableOpacity style={styles.secondaryBtn} onPress={handleCopyLink}>
+                      <Copy size={15} color={ui.colors.text} />
+                      <Text style={styles.secondaryBtnText}>Copy Link</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={styles.announceBtn}
+                      onPress={() => Linking.openURL(announcerLinkData.url)}
+                    >
+                      <ExternalLink size={15} color="#FFFFFF" />
+                      <Text style={styles.announceBtnText}>Open Portal</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ) : null}
+            </Pressable>
+          </Pressable>
+        </Modal>
+
+        {/* Instant Local Preview Modal */}
+        <ItemPreviewModal
+          item={previewItem}
+          onClose={() => setPreviewItem(null)}
+          onAnnounce={requestAnnounceSingle}
+          announcing={announceMutation.isPending}
+        />
+
+        {/* Cross-Platform Confirmation Modal (Web + Mobile safe) */}
+        <AnnouncerConfirmModal
+          visible={Boolean(confirmState)}
+          title={confirmState?.title ?? ''}
+          message={confirmState?.message ?? ''}
+          confirmLabel={confirmState?.confirmLabel ?? 'Confirm'}
+          tone={confirmState?.tone ?? 'primary'}
+          loading={busy}
+          onCancel={() => setConfirmState(null)}
+          onConfirm={async () => {
+            if (!confirmState) return;
+            try {
+              await confirmState.action();
+              setConfirmState(null);
+            } catch (e: any) {
+              setConfirmState(null);
+              showToast('error', e?.message || 'Action failed.');
+            }
+          }}
+        />
+      </ScrollView>
     </>
   );
 }
 
+export default function SmartAnnouncerPage() {
+  return (
+    <SmartAnnouncerErrorBoundary>
+      <SmartAnnouncerContent />
+    </SmartAnnouncerErrorBoundary>
+  );
+}
+
 const styles = StyleSheet.create({
-  container: {
-    padding: 24,
-    gap: 24,
-    maxWidth: 1000,
-    marginHorizontal: 'auto',
-    width: '100%',
+  pageBg: {
+    flex: 1,
+    backgroundColor: ui.colors.background,
   },
-  header: {
+  container: {
+    padding: 20,
+    gap: 16,
+    maxWidth: 1120,
+    width: '100%',
+    alignSelf: 'center',
+    paddingBottom: 48,
+  },
+  centerScreen: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 32,
+    gap: 12,
+    backgroundColor: ui.colors.background,
+  },
+  loaderText: {
+    fontFamily: 'Poppins_400Regular',
+    fontSize: 14,
+    color: ui.colors.textMuted,
+  },
+  headerCard: {
+    backgroundColor: ui.colors.surface,
+    borderRadius: ui.radius.xl,
+    borderWidth: 1,
+    borderColor: ui.colors.border,
+    padding: 20,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 16,
+    ...ui.shadow,
+  },
+  headerTitleGroup: {
+    flex: 1,
+    minWidth: 260,
+  },
+  headerBadgeRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginBottom: 8,
+  },
+  livePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: ui.colors.primarySoft,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  livePillText: {
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 11,
+    color: ui.colors.primary,
+  },
+  countPill: {
+    backgroundColor: ui.colors.surfaceMuted,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: ui.colors.border,
+  },
+  countPillText: {
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 11,
+    color: ui.colors.text,
+  },
+  pageTitle: {
+    fontFamily: 'Poppins_900Black',
+    fontSize: 24,
+    color: ui.colors.text,
+  },
+  pageSubtitle: {
+    fontFamily: 'Poppins_400Regular',
+    fontSize: 13,
+    color: ui.colors.textMuted,
+    marginTop: 2,
+  },
+  headerActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  secondaryBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: ui.radius.md,
+    borderWidth: 1,
+    borderColor: ui.colors.border,
+    backgroundColor: ui.colors.surface,
+  },
+  secondaryBtnText: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 12.5,
+    color: ui.colors.text,
+  },
+  cleanBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: ui.radius.md,
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    backgroundColor: ui.colors.warningSoft,
+  },
+  cleanBtnText: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 12.5,
+    color: '#B45309',
+  },
+  disabledBtn: {
+    opacity: 0.55,
+  },
+  errorBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: ui.colors.dangerSoft,
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    borderRadius: ui.radius.lg,
+    padding: 12,
+  },
+  errorBannerText: {
+    fontFamily: 'Poppins_400Regular',
+    fontSize: 13,
+    color: ui.colors.danger,
+    flex: 1,
+  },
+  infoBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: ui.colors.warningSoft,
+    borderWidth: 1,
+    borderColor: '#FDE68A',
+    borderRadius: ui.radius.lg,
+    padding: 12,
+  },
+  infoBannerText: {
+    fontFamily: 'Poppins_400Regular',
+    fontSize: 12.5,
+    color: '#92400E',
+    flex: 1,
+  },
+  toastBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    borderWidth: 1,
+    borderRadius: ui.radius.lg,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  toastSuccess: {
+    backgroundColor: ui.colors.successSoft,
+    borderColor: '#BBF7D0',
+  },
+  toastError: {
+    backgroundColor: ui.colors.dangerSoft,
+    borderColor: '#FECACA',
+  },
+  toastInfo: {
+    backgroundColor: ui.colors.infoSoft,
+    borderColor: '#BFDBFE',
+  },
+  toastText: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 12.5,
+    flex: 1,
+  },
+  sectionCard: {
+    backgroundColor: ui.colors.surface,
+    borderRadius: ui.radius.xl,
+    borderWidth: 1,
+    borderColor: ui.colors.border,
+    padding: 16,
+    gap: 12,
+    ...ui.shadow,
+  },
+  sectionHeaderRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
     flexWrap: 'wrap',
-    gap: 16,
+    gap: 8,
   },
-  title: {
-    fontSize: 28,
-    fontWeight: '700',
-    color: ui.colors.text,
-    marginBottom: 4,
-  },
-  subtitle: {
-    fontSize: 16,
-    color: ui.colors.textMuted,
-  },
-  refreshBtn: {
+  sectionTitleWrap: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 8,
+  },
+  sectionTitle: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 15,
+    color: ui.colors.text,
+  },
+  sectionHint: {
+    fontFamily: 'Poppins_400Regular',
+    fontSize: 12,
+    color: ui.colors.textMuted,
+  },
+  standingsStrip: {
+    gap: 10,
+    paddingVertical: 2,
+  },
+  standingChipCard: {
+    minWidth: 140,
+    maxWidth: 185,
+    backgroundColor: ui.colors.surfaceMuted,
+    borderRadius: ui.radius.lg,
+    borderWidth: 1,
+    borderColor: ui.colors.border,
+    padding: 12,
+    gap: 3,
+  },
+  standingFirstCard: {
+    backgroundColor: '#FFFBEB',
+    borderColor: '#FDE68A',
+  },
+  standingSelectedCard: {
+    borderColor: ui.colors.primary,
+    borderWidth: 2,
+    backgroundColor: ui.colors.primarySoft,
+  },
+  standingRankRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  standingRank: {
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 12,
+    color: ui.colors.textMuted,
+  },
+  deltaBadge: {
+    backgroundColor: ui.colors.primary,
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 1,
+  },
+  deltaBadgeText: {
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 10,
+    color: '#FFFFFF',
+  },
+  standingTeamName: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 13,
+    color: ui.colors.text,
+  },
+  standingPoints: {
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 14,
+    color: ui.colors.primary,
+  },
+  controlsTopRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 12,
+  },
+  setSizeWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  setSizeLabel: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 12.5,
+    color: ui.colors.textMuted,
+    marginRight: 2,
+  },
+  sizePill: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: ui.radius.sm,
+    backgroundColor: ui.colors.surfaceMuted,
+    borderWidth: 1,
+    borderColor: ui.colors.border,
+  },
+  sizePillActive: {
+    backgroundColor: ui.colors.primary,
+    borderColor: ui.colors.primary,
+  },
+  sizePillText: {
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 12,
+    color: ui.colors.text,
+  },
+  sizePillTextActive: {
+    color: '#FFFFFF',
+  },
+  sizeInput: {
+    width: 44,
+    height: 32,
+    borderRadius: ui.radius.sm,
+    borderWidth: 1,
+    borderColor: ui.colors.border,
+    backgroundColor: ui.colors.surface,
+    textAlign: 'center',
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 12,
+    color: ui.colors.text,
+  },
+  teamChipsRow: {
+    gap: 8,
+    paddingVertical: 2,
+  },
+  teamChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: ui.colors.border,
+    backgroundColor: ui.colors.surfaceMuted,
+  },
+  teamChipActive: {
+    backgroundColor: ui.colors.primary,
+    borderColor: ui.colors.primary,
+  },
+  teamChipText: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 12.5,
+    color: ui.colors.text,
+  },
+  teamChipTextActive: {
+    color: '#FFFFFF',
+  },
+  emptyCard: {
+    backgroundColor: ui.colors.surface,
+    borderRadius: ui.radius.xl,
+    borderWidth: 1,
+    borderColor: ui.colors.border,
+    padding: 40,
+    alignItems: 'center',
+    gap: 10,
+    ...ui.shadow,
+  },
+  emptyTitle: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 18,
+    color: ui.colors.text,
+    textAlign: 'center',
+  },
+  emptySubtitle: {
+    fontFamily: 'Poppins_400Regular',
+    fontSize: 13,
+    color: ui.colors.textMuted,
+    textAlign: 'center',
+    maxWidth: 480,
+  },
+  orangeWarningCard: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 12,
+    backgroundColor: '#FFF7ED',
+    borderWidth: 1.5,
+    borderColor: '#FB923C',
+    borderRadius: ui.radius.xl,
+    padding: 16,
+  },
+  orangeWarningTitle: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 14,
+    color: '#C2410C',
+    marginBottom: 4,
+  },
+  orangeWarningBody: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 13.5,
+    lineHeight: 20,
+    color: '#EA580C',
+  },
+  summaryCard: {
+    backgroundColor: ui.colors.primarySoft,
+    borderRadius: ui.radius.xl,
+    borderWidth: 1,
+    borderColor: '#99F6E4',
+    padding: 18,
+    gap: 14,
+  },
+  summaryTopRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 12,
+  },
+  summaryEyebrow: {
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 11,
+    letterSpacing: 0.6,
+    color: ui.colors.primary,
+  },
+  summaryHeadline: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 16,
+    color: ui.colors.text,
+    marginTop: 2,
+  },
+  summaryActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  setLinkBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: ui.colors.surface,
+    borderWidth: 1,
+    borderColor: ui.colors.primary,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: ui.radius.md,
+  },
+  setLinkBtnSynced: {
+    backgroundColor: '#CCFBF1',
+  },
+  setLinkBtnText: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 12.5,
+    color: ui.colors.primary,
+  },
+  announceSetBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
     backgroundColor: ui.colors.primary,
     paddingHorizontal: 16,
     paddingVertical: 10,
-    borderRadius: 8,
-    gap: 8,
+    borderRadius: ui.radius.md,
   },
-  disabledBtn: {
-    opacity: 0.7,
+  announceSetBtnText: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 12.5,
+    color: '#FFFFFF',
   },
-  refreshText: {
-    color: 'white',
-    fontWeight: '600',
-    fontSize: 14,
-  },
-  loader: {
-    padding: 48,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 16,
-  },
-  loaderText: {
-    color: ui.colors.textMuted,
-    fontSize: 16,
-  },
-  list: {
-    gap: 16,
-  },
-  row: {
+  projectedGrid: {
     flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'white',
-    borderRadius: 8,
-    padding: 16,
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  projectedMiniCard: {
+    flex: 1,
+    minWidth: 150,
+    backgroundColor: ui.colors.surface,
+    borderRadius: ui.radius.lg,
     borderWidth: 1,
     borderColor: ui.colors.border,
-    shadowColor: ui.shadow.shadowColor,
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 2,
-    elevation: 2,
-    gap: 16,
-    flexWrap: 'wrap',
+    padding: 12,
   },
-  topRow: {
+  projectedRankLabel: {
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 10.5,
+    color: ui.colors.textMuted,
+    textTransform: 'uppercase',
+  },
+  projectedTeamName: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 13.5,
+    color: ui.colors.text,
+    marginTop: 2,
+  },
+  projectedPts: {
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 14,
+    color: ui.colors.primary,
+    marginTop: 2,
+  },
+  listGap: {
+    gap: 12,
+  },
+  itemCard: {
+    backgroundColor: ui.colors.surface,
+    borderRadius: ui.radius.xl,
+    borderWidth: 1,
+    borderColor: ui.colors.border,
+    padding: 16,
+    gap: 12,
+    ...ui.shadow,
+  },
+  itemCardPrimary: {
     borderColor: ui.colors.primary,
     borderWidth: 2,
   },
-  rowLeft: {
-    flex: 1,
-    minWidth: 200,
-  },
-  badgeSmall: {
-    backgroundColor: ui.colors.primary,
-    alignSelf: 'flex-start',
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 4,
-    marginBottom: 8,
-  },
-  badgeTextSmall: {
-    color: 'white',
-    fontWeight: '700',
-    fontSize: 10,
-    textTransform: 'uppercase',
-  },
-  itemName: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: ui.colors.text,
-    marginBottom: 4,
-  },
-  orderTextSmall: {
-    fontSize: 12,
-    fontWeight: '500',
-    color: ui.colors.textMuted,
-  },
-  rowMiddle: {
-    flex: 2,
-    minWidth: 250,
-    backgroundColor: ui.colors.surfaceMuted,
-    padding: 12,
-    borderRadius: 8,
-  },
-  impactTitleSmall: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: ui.colors.textMuted,
-    marginBottom: 8,
-  },
-  statsCompact: {
+  itemCardTop: {
     flexDirection: 'row',
+    alignItems: 'flex-start',
     gap: 12,
-    marginBottom: 8,
-    flexWrap: 'wrap',
   },
-  statCompactText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: ui.colors.text,
-  },
-  leaderTextSmall: {
-    fontSize: 12,
-    color: ui.colors.textMuted,
-  },
-  leaderHighlight: {
-    fontWeight: '700',
-    color: ui.colors.text,
-  },
-  rowRight: {
-    justifyContent: 'center',
-  },
-  publishBtnSmall: {
-    flexDirection: 'row',
+  stepBadge: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    backgroundColor: ui.colors.primarySoft,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: ui.colors.text,
-    paddingVertical: 10,
-    paddingHorizontal: 16,
-    borderRadius: 8,
+  },
+  stepBadgeText: {
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 13,
+    color: ui.colors.primary,
+  },
+  itemTitleRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
     gap: 8,
   },
-  publishTextSmall: {
-    color: 'white',
-    fontWeight: '600',
+  itemTitle: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 16,
+    color: ui.colors.text,
+  },
+  itemSubtitle: {
+    fontFamily: 'Poppins_400Regular',
+    fontSize: 12.5,
+    color: ui.colors.textMuted,
+    marginTop: 2,
+  },
+  recommendedPill: {
+    backgroundColor: ui.colors.primary,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  recommendedPillText: {
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 10,
+    color: '#FFFFFF',
+    textTransform: 'uppercase',
+  },
+  leadChangePill: {
+    backgroundColor: ui.colors.warningSoft,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  leadChangePillText: {
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 10,
+    color: '#B45309',
+    textTransform: 'uppercase',
+  },
+  itemMetaChips: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+    marginTop: 8,
+  },
+  metaChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: ui.colors.surfaceMuted,
+    borderWidth: 1,
+    borderColor: ui.colors.border,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  metaChipText: {
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 10.5,
+    color: ui.colors.text,
+  },
+  targetDeltaChip: {
+    backgroundColor: ui.colors.successSoft,
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  targetDeltaChipText: {
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 10.5,
+    color: ui.colors.success,
+  },
+  dismissBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 8,
+    backgroundColor: ui.colors.surfaceMuted,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  itemCardBottom: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 12,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: ui.colors.surfaceMuted,
+  },
+  stepImpactBox: {
+    flex: 1,
+    minWidth: 240,
+    backgroundColor: ui.colors.surfaceMuted,
+    borderRadius: ui.radius.md,
+    padding: 10,
+    gap: 4,
+  },
+  stepImpactLabel: {
+    fontFamily: 'Poppins_400Regular',
+    fontSize: 12,
+    color: ui.colors.textMuted,
+  },
+  stepTop3Row: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  stepTop3Text: {
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 11,
+    color: ui.colors.text,
+  },
+  itemActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  previewBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: ui.radius.md,
+    borderWidth: 1,
+    borderColor: ui.colors.border,
+    backgroundColor: ui.colors.surface,
+  },
+  previewBtnText: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 12.5,
+    color: ui.colors.text,
+  },
+  announceBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: ui.radius.md,
+    backgroundColor: ui.colors.primary,
+  },
+  announceBtnText: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 12.5,
+    color: '#FFFFFF',
+  },
+  collapseHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  remainingRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    padding: 12,
+    borderRadius: ui.radius.lg,
+    borderWidth: 1,
+    borderColor: ui.colors.border,
+    backgroundColor: ui.colors.surfaceMuted,
+  },
+  remainingTitle: {
+    fontFamily: 'Poppins_700Bold',
     fontSize: 14,
+    color: ui.colors.text,
+  },
+  remainingSub: {
+    fontFamily: 'Poppins_400Regular',
+    fontSize: 12,
+    color: ui.colors.textMuted,
+  },
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.55)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 16,
+  },
+  linkModalCard: {
+    width: '100%',
+    maxWidth: 460,
+    backgroundColor: ui.colors.surface,
+    borderRadius: ui.radius.xl,
+    borderWidth: 1,
+    borderColor: ui.colors.border,
+    padding: 22,
+    gap: 16,
+    ...ui.shadow,
+  },
+  linkModalHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'flex-start',
+    gap: 12,
+  },
+  linkModalTitle: {
+    fontFamily: 'Poppins_700Bold',
+    fontSize: 18,
+    color: ui.colors.text,
+  },
+  linkModalSub: {
+    fontFamily: 'Poppins_400Regular',
+    fontSize: 12.5,
+    color: ui.colors.textMuted,
+    marginTop: 2,
+  },
+  tokenBox: {
+    backgroundColor: ui.colors.primarySoft,
+    borderRadius: ui.radius.lg,
+    padding: 14,
+    alignItems: 'center',
+  },
+  tokenBoxLabel: {
+    fontFamily: 'Montserrat_700Bold',
+    fontSize: 10.5,
+    color: ui.colors.textMuted,
+    textTransform: 'uppercase',
+    letterSpacing: 1,
+  },
+  tokenBoxValue: {
+    fontFamily: 'Poppins_900Black',
+    fontSize: 26,
+    color: ui.colors.primary,
+    letterSpacing: 4,
+    marginTop: 4,
+  },
+  urlBox: {
+    backgroundColor: ui.colors.surfaceMuted,
+    borderWidth: 1,
+    borderColor: ui.colors.border,
+    borderRadius: ui.radius.md,
+    padding: 12,
+  },
+  urlBoxText: {
+    fontFamily: 'Poppins_400Regular',
+    fontSize: 12.5,
+    color: ui.colors.text,
+  },
+  linkModalActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 10,
   },
 });
-
